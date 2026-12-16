@@ -141,6 +141,7 @@ for complete in (False, True):
                 patch.object(roll.model_feed, 'build', return_value=(dict(indices), model, complete, False)), \
                 patch.object(roll, 'restore'), patch.object(roll, 'verified', side_effect=sample_row), \
                 patch.object(roll, 'pack', side_effect=lambda path, items: published.update(items)), \
+                patch.object(roll, 'ft3_assets', return_value=[]), \
                 patch.object(roll, 'output'), patch.object(roll, 'LIMIT', 30_720):
             roll.build(work)
         assert list(catalog(published['runs.json'])) == ([head, hole] if complete else [hole])
@@ -205,3 +206,56 @@ if KEY == 'ecmwf':
             pass
         else:
             raise AssertionError('Unexpected path')
+
+# A three-hour slot requires all original fields on the same initialization.
+def sample_meta(names, interval):
+    return dict(reference_time=head, completed=True, variables=sorted(names),
+                valid_times=[stamp(last + timedelta(hours=h)) for h in range(0, 4, interval)])
+
+
+ground = sample_meta(roll.FT3_GROUND, 1)
+air = sample_meta(roll.FT3_AIR, 3)
+assert len(ground['variables']) == 10 and len(air['variables']) == 92
+for changes in ({}, {'completed': False}, {'reference_time': old},
+                {'variables': sorted(roll.FT3_AIR - {'vertical_velocity_975hPa'})}):
+    with patch.object(roll, 'ft3_read', side_effect=[serialize(ground), serialize(dict(air, **changes))]):
+        assert roll.ft3_ready(last) == (not changes)
+
+# A small independent fixture covers row deltas, missing values and the
+# continued availability of a phase after its full forecast ages out.
+import zlib
+end = stamp(last + STEP)
+grid = [*roll.FT3_GRID[:4], 2, 2]
+header = dict(version=1, key=KEY, run=head, end=end, kind='surface', grid=grid,
+              names=['rain', 'temperature', 'precipitation_phase'])
+frame = zlib.compress(serialize(header) + bytes(16) + bytes([0, 6, 0, 2, 0, 0, 128, 128]))
+with patch.object(roll, 'FT3_GRID', grid):
+    ref, plane = roll.phase_plane(frame, head, end)
+    assert zlib.decompress(plane) == roll.phase_header(head, end) + bytes([0, 6, 255, 2])
+    assert ref['inputs'] == digest(bytes(16))
+    try:
+        roll.phase_plane(frame, old, end)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Mixed forecast times')
+
+    with TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+        folder = Path(tmp)
+        items = package_data(rows, {}, {}, 'a' * 40)
+        original = items['runs.json']
+        pair = (dict(run=head, end=end, phase=ref), plane)
+        roll.include_ft3(items, [pair], folder)
+        manifest = roll.prepared_json(items['release.json'])
+        assert items['runs.json'] == original
+        assert manifest['files']['ft3.json']['sha256'] == digest(items['ft3.json'])
+        assert items['data/phase-' + ref['sha256'] + '.bin'] == plane
+        items['data/prepared-msm.json'] = serialize(dict(version=1, models={KEY: dict(run=old)}))
+        with patch.object(roll, 'ft3_ready', return_value=True) as probe:
+            window = roll.ft3_assets(items, manifest, folder, last + STEP)
+        assert len(window) == 56 and probe.call_count == 55
+        assert window[1] == pair and window[-1][0]['run'] == stamp(last - STEP * 54)
+        with patch.object(roll, 'LIMIT', 1):
+            tight = package_data(rows, {}, {}, 'a' * 40)
+            roll.include_ft3(tight, [pair], folder)
+            assert 'ft3.json' not in tight and tight['runs.json'] == original

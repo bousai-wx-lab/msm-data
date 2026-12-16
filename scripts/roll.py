@@ -11,12 +11,14 @@ import os
 import re
 import sys
 import subprocess
+from http.client import HTTPException
+import zlib
 import tarfile
 import time
 
 sys.path.insert(0, str(Path.cwd() / 'scripts'))
-from forecast import instant, stamp
-from package_pages import prepared_json, prepared_assets
+from forecast import instant, stamp, SOURCE, MODELS, UPPER, grid_window, surface_fields, upper_fields, MISSING
+from package_pages import prepared_json, prepared_assets, prepared_values
 from point_blocks import point_assets
 from update_maps import fully_prepared
 import model_feed
@@ -468,6 +470,172 @@ def record_length(path, size):
     return len(serialize({path: dict(bytes=size, sha256='0'*64)})) - 2
 
 
+# The 3D viewer uses the native FT3 pair, including 16 levels. Its seven-day
+# window is independent of the much larger complete runs in runs.json.
+FT3_GRID = grid_window(KEY)[0]
+FT3_GROUND = {'precipitation'} | {spec[0] for field, spec in surface_fields(KEY).items() if field not in ('snow', 'shortwave')}
+FT3_AIR = {f'{spec[0]}_{level}hPa' for level in UPPER[KEY][3] for spec in upper_fields(level).values()}
+FT3_LIMIT = 32_000
+PHASE_LIMIT = 220_000
+
+
+def ft3_read(url, limit):
+    # An optional hint must never tie up a normal forecast build for minutes.
+    with urlopen(Request(url, headers={'Cache-Control': 'no-cache'}), timeout=5) as response:
+        if response.geturl() != url or response.status != 200:
+            raise ValueError('Unexpected FT3 response')
+        data = response.read(limit + 1)
+    if not 0 < len(data) <= limit:
+        raise ValueError('Invalid FT3 size')
+    return data
+
+
+def ft3_ready(start):
+    for domain, fields, step in ((MODELS[KEY][0], FT3_GROUND, timedelta(hours=1)),
+                                 (UPPER[KEY][0], FT3_AIR, STEP)):
+        meta = json.loads(ft3_read(f'{SOURCE}/{domain}/{start:%Y/%m/%d/%H00Z}/meta.json', 150_000))
+        names = meta['variables']
+        if (meta.get('completed') is not True or instant(meta['reference_time']) != start
+                or not isinstance(names, list) or not all(re.fullmatch('[a-zA-Z0-9_]+', n) for n in names)
+                or not fields.issubset(names) or not 1 <= len(meta['valid_times']) <= 120):
+            return False
+        times = [instant(t) for t in meta['valid_times']]
+        if (times[0] < start or start + STEP not in times
+                or any(b - a != step for a, b in zip(times, times[1:]))):
+            return False
+    return True
+
+
+def phase_header(run, end):
+    return f'msm-ft3-v1 {run} {end}\n'.encode('ascii')
+
+
+def phase_plane(raw, run, end):
+    # Only frames already verified by prepared_assets enter this path.
+    width, height = FT3_GRID[4:]
+    stream = zlib.decompressobj()
+    data = stream.decompress(raw, 4096 + width * height * 22)
+    if not stream.eof or stream.unused_data:
+        raise ValueError('Invalid FT3 surface')
+    head, body = data.split(b'\n', 1)
+    meta = prepared_json(head)
+    names = meta.pop('names')
+    if meta != dict(version=1, key=KEY, run=run, end=end, grid=FT3_GRID, kind='surface'):
+        raise ValueError('Mismatched FT3 surface')
+    fields = prepared_values(body, names, width, height)
+    checksum = sha256(fields['rain'].astype('<i2', copy=False).tobytes())
+    checksum.update(fields['temperature'].astype('<i2', copy=False).tobytes())
+    values = fields['precipitation_phase']
+    values[values == MISSING] = 255
+    blob = zlib.compress(phase_header(run, end) + values.astype('u1').tobytes())
+    return dict(bytes=len(blob), sha256=digest(blob), inputs=checksum.hexdigest()), blob
+
+
+def ft3_previous(index, cache, path, limit):
+    ref = index['files'][path]
+    size = ref['bytes']
+    if type(size) is not int or not 0 < size <= limit:
+        raise ValueError('Invalid FT3 record')
+    expected = hashed(ref['sha256'])
+    local = cache / Path(path).name
+    if not local.is_symlink() and local.is_file() and local.stat().st_size == size:
+        data = local.read_bytes()
+        if digest(data) == expected:
+            return data
+    data = ft3_read(HERE + path + '?v=' + expected, size)
+    if len(data) != size or digest(data) != expected:
+        raise ValueError('Invalid FT3 object')
+    return data
+
+
+def ft3_assets(items, index, cache, now):
+    latest = now.replace(hour=now.hour // 3 * 3, minute=0, second=0, microsecond=0)
+    times = [latest - i * STEP for i in range(56)]
+    old = {}
+    optional_errors = (HTTPException, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, zlib.error)
+    if 'ft3.json' in index['files']:
+        try:
+            previous = prepared_json(ft3_previous(index, cache, 'ft3.json', FT3_LIMIT))
+            if previous['key'] == KEY and previous['grid'] == FT3_GRID and len(previous['runs']) <= 56:
+                old = {row['run']: row for row in previous['runs']}
+        except optional_errors:
+            print('Rechecking FT3 availability')
+    # A partial first wave may include FT3 before its complete run enters history.
+    refs = {r['run']: 'data/prepared-' + r['maps'] + '.json' for r in catalog(items['runs.json']).values()}
+    active = 'data/prepared-msm.json'
+    refs[prepared_json(items[active])['models'][KEY]['run']] = active
+    deadline = time.monotonic() + 30
+
+    def one(start):
+        run, end = stamp(start), stamp(start + STEP)
+        cached = old.get(run, {})
+        known = cached.get('end') == end
+        try:
+            if not known and (time.monotonic() >= deadline or not ft3_ready(start)):
+                return None
+        except optional_errors:
+            return None
+        row = dict(run=run, end=end)
+        try:
+            if run in refs:
+                model = prepared_json(items[refs[run]])['models'][KEY]
+                frame = model['frames'][end]
+                if model['run'] != run or 'upper' not in frame:
+                    return row, None
+                raw = items['data/prepared-' + hashed(frame['surface']['sha']) + '.bin']
+                ref, blob = phase_plane(raw, run, end)
+            elif known and 'phase' in cached and time.monotonic() < deadline:
+                # Carry compact classifications even after the full maps age out.
+                ref = cached['phase']
+                code = hashed(ref['sha256'])
+                hashed(ref['inputs'])
+                blob = ft3_previous(index, cache, 'data/phase-' + code + '.bin', PHASE_LIMIT)
+                if (set(ref) != {'bytes', 'sha256', 'inputs'} or len(blob) != ref['bytes']
+                        or digest(blob) != code):
+                    raise ValueError('Wrong FT3 plane')
+            else:
+                return row, None
+            if len(blob) <= PHASE_LIMIT:
+                row['phase'] = ref
+                return row, blob
+        except optional_errors:
+            pass  # This viewer can classify the exact same native data locally.
+        return row, None
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return [pair for pair in pool.map(one, times) if pair]
+
+
+def include_ft3(items, pairs, staged):
+    # Admit optional objects only after the normal history has its full budget.
+    # Count their inventory records and tar padding, newest classifications first.
+    if not pairs:
+        return
+    rows = [row for row, _ in pairs]
+    release = prepared_json(items['release.json'])
+    additions = {'data/phase-' + row['phase']['sha256'] + '.bin': blob
+                 for row, blob in pairs if blob is not None}
+    while True:
+        additions['ft3.json'] = serialize(dict(version=1, key=KEY, grid=FT3_GRID, runs=rows))
+        records = {name: dict(bytes=len(raw), sha256=digest(raw)) for name, raw in additions.items()}
+        inventory = serialize(dict(release, files={**release['files'], **records}))
+        sizes = [len(v) for k, v in items.items() if k != 'release.json']
+        if (len(additions['ft3.json']) <= FT3_LIMIT and len(inventory) <= INVENTORY_LIMIT and
+                archive_size([*sizes, len(inventory), *map(len, additions.values())]) < LIMIT):
+            items.update(additions)
+            items['release.json'] = inventory
+            for path, raw in additions.items():
+                (staged / Path(path).name).write_bytes(raw)
+            print('FT3 availability', len(rows), 'classifications', len(additions) - 1)
+            return
+        for row in reversed(rows):
+            if 'phase' in row:
+                del additions['data/phase-' + row.pop('phase')['sha256'] + '.bin']
+                break
+        else:
+            return
+
+
 def build(work):
     phase = os.environ['PHASE']
     site, snapshot_id, index = snapshot(hashed(os.environ['EXPECTED']))
@@ -554,6 +722,8 @@ def build(work):
             budget.archive_bytes != archive_size(map(len, items.values()))):
         raise ValueError('Unexpected deployment footprint')
     print('Site bytes', budget.public_bytes, 'archive', budget.archive_bytes, 'retained', len(entries_out))
+    pairs = ft3_assets(items, index, store, datetime.now(timezone.utc))
+    include_ft3(items, pairs, staged)
     next_id = digest(items['release.json'])
     output('more', more)
     if next_id == snapshot_id and not more:
