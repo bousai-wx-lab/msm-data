@@ -4,7 +4,7 @@
     {
       "path": ".github/workflows/privacy-gate.yml",
       "bytes": 12717,
-      "sha256": "d9107bf458f8a50fce169311836415da058c4891e54dd4fb58070eb1274c8155",
+      "sha256": "d26a9bc2ff6732ea3094b51664fd24a157fc5714222874a4a901443810e7c1bc",
       "mime_type": "application/yaml"
     },
     {
@@ -27,8 +27,8 @@
     },
     {
       "path": "scripts/roll.py",
-      "bytes": 16092,
-      "sha256": "8f3a0b5e0f551d34f5f7e2c381dc096edd6ff5783747777b42931c57cd9ba6df",
+      "bytes": 16126,
+      "sha256": "0810ebeb9210736971b9b022f17885208e789053f6782d5c381370b8c6c3dfb0",
       "mime_type": "text/x-python"
     },
     {
@@ -39,8 +39,8 @@
     },
     {
       "path": "scripts/test_archive.py",
-      "bytes": 2518,
-      "sha256": "f9c23872dc7e7e8e6bd31fba50d07317457ba2731387d33a4ba16046b5a1dee2",
+      "bytes": 2996,
+      "sha256": "26bbd7ecbac932b0d9398dd4056f145642527f0e7982250ee4266c632c05ce9f",
       "mime_type": "text/x-python"
     }
   ]
