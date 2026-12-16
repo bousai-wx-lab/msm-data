@@ -27,8 +27,8 @@
     },
     {
       "path": "scripts/roll.py",
-      "bytes": 22059,
-      "sha256": "58fcb50935a4925ab988e1273f4194d855f9d0a86197353b0642feabaf587579",
+      "bytes": 23632,
+      "sha256": "6fb2a15596216df7db182e9f61369e742ef2fa6409ea96f479b36f454f8287ca",
       "mime_type": "text/x-python"
     },
     {
@@ -39,8 +39,8 @@
     },
     {
       "path": "scripts/test_archive.py",
-      "bytes": 5281,
-      "sha256": "00a00194893815a15e99bbf8ab64bbff4291afabe1cb4ed41724df4d39a0a743",
+      "bytes": 10261,
+      "sha256": "988d1048dbd5d3828e015ddd5e6636c2e2a961664f46115eae6c1613cd672a8a",
       "mime_type": "text/x-python"
     }
   ]
